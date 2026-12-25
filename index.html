@@ -3161,7 +3161,7 @@ const hash = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 
 const tripPayload = t => { const c = { ...t }; delete c.meId; return JSON.stringify(c); };
 const MISC_KEYS = ['pocket', 'menus', 'region'];  // 不同步 apiKey 等金鑰
 
-let SDK = null, app = null, auth = null, db = null, user = null, unsubTrips = null, unsubMisc = null;
+let SDK = null, app = null, auth = null, db = null, rdb = null, user = null, unsubTrips = null, unsubMisc = null;
 let status = '', applying = false, pushTimer = null, ready = false, authErr = '';
 const sync = () => (S.sync ||= { sig: {}, mt: {}, me: {}, known: [] });
 
@@ -3169,8 +3169,8 @@ async function loadSdk(){
   if (SDK) return SDK;
   if (window.__FB_SDK__) return (SDK = window.__FB_SDK__);
   const u = n => `https://www.gstatic.com/firebasejs/${V}/firebase-${n}.js`;
-  const [a, b, c] = await Promise.all([import(u('app')), import(u('auth')), import(u('firestore'))]);
-  return (SDK = { ...a, ...b, ...c });
+  const [a, b, c, d] = await Promise.all([import(u('app')), import(u('auth')), import(u('firestore')), import(u('database')).catch(() => null)]);
+  return (SDK = { ...a, ...b, ...c, rtdb: d });
 }
 
 async function init(){
@@ -3178,6 +3178,7 @@ async function init(){
   try {
     const s = await loadSdk();
     app = s.initializeApp(cfg); auth = s.getAuth(app); db = s.getFirestore(app);
+    try { if (s.rtdb) rdb = s.rtdb.getDatabase(app, cfg.databaseURL || `https://${cfg.projectId}-default-rtdb.firebaseio.com`); } catch (e) { rdb = null; }
     s.onAuthStateChanged(auth, u => { user = u; if (u) { startSync(); museStart(); } else { stopSync(); museStop(); } refreshUI(); });
     try { await s.getRedirectResult?.(auth); } catch (e) { authErr = e.code || String(e); }
     ready = true; return true;
@@ -3298,67 +3299,60 @@ function homeBind(root){
 }
 function refreshUI(){ const h = document.getElementById('cl_home'); if (h && S.view === 'home') { const tmp = document.createElement('div'); tmp.innerHTML = homeHTML(); h.replaceWith(tmp.firstElementChild); homeBind(document.getElementById('root')); } const p = document.getElementById('cl_panel'); if (p) p.innerHTML = panelHTML(); bindPanel(); }
 
-const RULES = `rules_version = '2';
-service cloud.firestore { match /databases/{db}/documents {
-  match /users/{u} { allow read, write: if request.auth.uid == u; }
-  match /users/{u}/private/{d} { allow read, write: if request.auth.uid == u; }
-  match /users/{u}/inbox/{k}/items/{i} {
-    allow read, update, delete: if request.auth.uid == u;
-    allow get: if i == 'probe' && get(/databases/$(db)/documents/users/$(u)/private/muse).data.key == k;
-    allow create: if (request.auth != null && request.auth.uid == u) || (get(/databases/$(db)/documents/users/$(u)/private/muse).data.key == k
-      && request.resource.data.keys().hasOnly(['kind','payload','source_url','trip_id','status'])
-      && request.resource.data.keys().hasAll(['kind','payload','status'])
-      && request.resource.data.kind in ['place','flight','stay']
-      && request.resource.data.status == 'pending'
-      && request.resource.data.payload is string && request.resource.data.payload.size() < 20000
-      && (!('source_url' in request.resource.data) || (request.resource.data.source_url is string && request.resource.data.source_url.size() < 600))
-      && (!('trip_id' in request.resource.data) || request.resource.data.trip_id == null || (request.resource.data.trip_id is string && request.resource.data.trip_id.size() < 80)));
-  }
-  match /invites/{c} { allow read, create: if request.auth != null; }
-  match /trips/{t} {
-    allow create: if request.auth.uid in request.resource.data.owners;
-    allow read, delete: if request.auth.uid in resource.data.owners;
-    allow update: if request.auth.uid in resource.data.owners
-      || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['owners'])
-          && request.auth.uid in request.resource.data.owners
-          && exists(/databases/$(db)/documents/invites/$(resource.data.code)));
-  }
-}}`;
+const RULES = `{
+  "rules": { "users": { "$uid": {
+    "muse": { ".read": "auth != null && auth.uid === $uid", ".write": "auth != null && auth.uid === $uid" },
+    "inbox": {
+      ".read": "auth != null && auth.uid === $uid",
+      "$key": { "items": { "$item": {
+        ".write": "(auth != null && auth.uid === $uid) || (!data.exists() && newData.exists() && root.child('users').child($uid).child('muse').child('key').val() === $key)",
+        ".validate": "newData.hasChildren(['kind','payload','status'])",
+        "kind": { ".validate": "newData.isString() && (newData.val() === 'place' || newData.val() === 'flight' || newData.val() === 'stay')" },
+        "payload": { ".validate": "newData.isString() && newData.val().length < 20000" },
+        "source_url": { ".validate": "newData.isString() && newData.val().length < 600" },
+        "trip_id": { ".validate": "newData.isString() && newData.val().length < 80" },
+        "status": { ".validate": "newData.isString() && (newData.val() === 'pending' || ((auth != null && auth.uid === $uid) && (newData.val() === 'confirmed' || newData.val() === 'rejected')))" },
+        "$other": { ".validate": false }
+      } } }
+    }
+  } } }
+}`;
+/* Firestore 規則（行程同步用）見下方「帳號與雲端同步」說明 */
 
 /* ---------- Muse 收件匣：Muse 把整理好的地點／航班／住宿寫進「待確認」，你確認後才進行程 ---------- */
 let museDoc = null, museItems = new Map(), museUnsubs = [], museSig = '', museErr = '', unsubMuseKey = null, museRedraw = null;
-const museRef = () => SDK.doc(db, 'users', user.uid, 'private', 'muse');
+const R = () => SDK.rtdb;
+const museRef = () => R().ref(rdb, 'users/' + user.uid + '/muse');
+const PUSH = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+const pushTime = id => { if (typeof id !== 'string' || id.length !== 20) return 0; let t = 0; for (let i = 0; i < 8; i++) { const k = PUSH.indexOf(id[i]); if (k < 0) return 0; t = t * 64 + k; } return t; };
 const museKeys = () => museDoc && museDoc.key ? [museDoc.key, ...(museDoc.history || [])] : [];
 const museGen = () => { const a = new Uint8Array(32); crypto.getRandomValues(a); return 'tripg_' + [...a].map(b => b.toString(16).padStart(2, '0')).join(''); };
 const musePending = () => [...museItems.values()].filter(x => x.status === 'pending').sort((a, b) => b.ts - a.ts);
 const museN = () => { const n = musePending().length; return n ? ' ' + n : ''; };
 function museStart(){
   museStop(); museErr = '';
-  unsubMuseKey = SDK.onSnapshot(museRef(), snap => { museDoc = snap.exists() ? snap.data() : null; museErr = ''; museWatch(); museProbe(museDoc && museDoc.key); museUI(); }, err => { museErr = err.code || String(err.message); museUI(); });
+  if (!rdb || !SDK.rtdb) { museErr = 'rtdb-unavailable'; museUI(); return; }
+  unsubMuseKey = R().onValue(museRef(), snap => { museDoc = snap.exists() ? snap.val() : null; if (museDoc && !Array.isArray(museDoc.history)) museDoc.history = museDoc.history ? Object.values(museDoc.history) : []; museErr = ''; museWatch(); museUI(); }, err => { museErr = err.code || String(err.message); museUI(); });
 }
 function museStop(){
   try { unsubMuseKey?.(); } catch (e) {} unsubMuseKey = null;
   museUnsubs.forEach(f => { try { f(); } catch (e) {} }); museUnsubs = []; museItems = new Map(); museSig = ''; museDoc = null;
 }
 function museRead(d){
-  const x = d.data() || {}; let p = null, bad = '';
+  const x = d.val() || {}; let p = null, bad = '';
   try { p = JSON.parse(x.payload); } catch (e) { bad = '內容不是正確的 JSON'; }
   if (p && (typeof p !== 'object' || Array.isArray(p))) { p = null; bad = '內容格式不對'; }
   if (!['place', 'flight', 'stay'].includes(x.kind)) bad = bad || '不認識的類型';
   if (p && p.kind && p.kind !== x.kind) bad = '類型和內容不一致，已擋下';
-  let ts = 0; try { const c = d._document && d._document.createTime; ts = ((c && c.toTimestamp ? c.toTimestamp().seconds : c && c.timestamp ? c.timestamp.seconds : 0) || 0) * 1000; } catch (e) {}
+  const ts = pushTime(d.key);
   return { kind: x.kind, status: x.status || 'pending', p, bad, src: typeof x.source_url === 'string' ? x.source_url : '', tripId: typeof x.trip_id === 'string' ? x.trip_id : '', ts };
-}
-const museProbed = new Set();
-async function museProbe(k){
-  if (!k || museProbed.has(k)) return; museProbed.add(k);
-  try { await SDK.setDoc(SDK.doc(db, 'users', user.uid, 'inbox', k, 'items', 'probe'), { kind: 'ping', status: 'done', payload: 'ok' }); } catch (e) { museProbed.delete(k); }
 }
 function museWatch(){
   const keys = museKeys(), sig = keys.join(','); if (sig === museSig) return; museSig = sig;
   museUnsubs.forEach(f => { try { f(); } catch (e) {} }); museUnsubs = []; museItems = new Map();
-  for (const k of keys) museUnsubs.push(SDK.onSnapshot(SDK.collection(db, 'users', user.uid, 'inbox', k, 'items'), snap => {
-    for (const ch of snap.docChanges()) { const id = k + '/' + ch.doc.id; if (ch.type === 'removed') museItems.delete(id); else museItems.set(id, { id, ref: ch.doc.ref, ...museRead(ch.doc) }); }
+  for (const k of keys) museUnsubs.push(R().onValue(R().ref(rdb, 'users/' + user.uid + '/inbox/' + k + '/items'), snap => {
+    for (const id of [...museItems.keys()]) if (id.startsWith(k + '/')) museItems.delete(id);
+    snap.forEach(ch => { const id = k + '/' + ch.key; museItems.set(id, { id, ref: ch.ref, ...museRead(ch) }); });
     museUI();
   }, err => { museErr = err.code || String(err.message); museUI(); }));
 }
@@ -3370,7 +3364,8 @@ function museUI(){
 function museBtn(){ return user ? `<button class="pill" id="t_inbox">📬 待確認<span data-muse-n>${museN()}</span></button>` : ''; }
 function museInfoText(){
   const cfg = readCfg() || {};
-  return `TripG × Muse 連接資訊（不含 key；key 請只貼進 Muse 的安全頁面，不要貼在聊天）\n專案：${cfg.projectId}\n使用者 UID：${user.uid}\nFirebase Web API key（公開識別碼）：${cfg.apiKey}\n寫入方式：POST https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/(default)/documents/users/${user.uid}/inbox/{KEY}/items?documentId={import_key 的 SHA-256 hex}&key={Firebase Web API key}\n欄位：kind(place|flight|stay)、payload(單一物件的 JSON 字串)、source_url、trip_id(可空)、status 固定 "pending"，不要多帶其他欄位。`;
+  const host = cfg.databaseURL || `https://${cfg.projectId}-default-rtdb.firebaseio.com`;
+  return `TripG × Muse 連接資訊（不含 key；key 請只貼進 Muse 的安全頁面，不要貼在聊天）\n寫入方式：POST ${host}/users/${user.uid}/inbox/{KEY}/items.json（{KEY} 放在網址路徑，由連接器注入；不需要 API key）\n內容（JSON）：{"kind":"place|flight|stay","payload":"單一物件的 JSON 字串（含 schema_version、import_key）","source_url":"…","trip_id":"可省略","status":"pending"}，不要多帶其他欄位。`;
 }
 async function museCopy(txt, okMsg){
   try { await navigator.clipboard.writeText(txt); } catch (e) { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e2) {} ta.remove(); }
@@ -3378,14 +3373,14 @@ async function museCopy(txt, okMsg){
 }
 function museHTML(){
   const k = museDoc && museDoc.key, n = musePending().length;
-  const err = museErr ? `<div class="err" style="margin-top:6px">${/permission/i.test(museErr) ? '讀不到收件匣：Firestore 規則還沒更新。請打開下面「Firestore 規則」複製，貼到 Firebase 主控台 → Firestore → 規則 → 發布。' : '收件匣連線失敗：' + esc2(museErr)}</div>` : '';
+  const err = museErr ? `<div class="err" style="margin-top:6px">${/permission/i.test(museErr) ? (museErr === 'rtdb-unavailable' ? '收件匣需要 Realtime Database，目前載入不到，請重新整理。' : '讀不到收件匣：Realtime Database 規則還沒發布。請打開下面規則複製，貼到 Firebase 主控台 → Realtime Database → 規則 → 發布。') : '收件匣連線失敗：' + esc2(museErr)}</div>` : '';
   return `<b>📬 Muse 連接</b>
     <div class="sub" style="margin-top:6px">讓 Muse 把整理好的 IG／Gmail 地點、航班、住宿放進「待確認」。你按確認才會進行程，Muse 沒辦法直接改你的行程。</div>${err}
     ${k ? `<div class="sub" style="margin-top:8px">目前的 key：<code>${esc2(k.slice(0, 12))}…</code>（只有你登入後看得到）</div>
       <div class="col2" style="margin-top:8px"><button class="btn sm" id="mu_ck">複製 key</button><button class="btn sm" id="mu_ci">複製連接資訊</button></div>
       <div class="col2" style="margin-top:8px"><button class="btn sm primary" id="mu_open">📬 待確認${n ? '（' + n + '）' : ''}</button><button class="btn sm danger" id="mu_regen">重新產生（舊的失效）</button></div>`
     : `<button class="btn sm primary" id="mu_gen" style="margin-top:8px">產生 Muse key</button>`}
-    <details style="margin-top:10px"><summary style="cursor:pointer">Firestore 規則（有更新，要重新發布一次）</summary><textarea class="i" id="mu_rules" rows="10" readonly style="font-size:11px">${esc2(RULES)}</textarea></details>`;
+    <details style="margin-top:10px"><summary style="cursor:pointer">Realtime Database 規則（收件匣用）</summary><textarea class="i" id="mu_rules" rows="10" readonly style="font-size:11px">${esc2(RULES)}</textarea></details>`;
 }
 function museBind(r){
   r.querySelector('#mu_gen')?.addEventListener('click', museMake);
@@ -3398,7 +3393,7 @@ function museBind(r){
 async function museMake(){
   try {
     const old = museDoc && museDoc.key; const hist = [...(museDoc && museDoc.history || [])]; if (old) hist.unshift(old);
-    await SDK.setDoc(museRef(), { key: museGen(), history: hist.slice(0, 10), mt: Date.now() });
+    await R().set(museRef(), { key: museGen(), history: hist.slice(0, 10), mt: Date.now() });
     toast('已產生新的 key');
   } catch (e) { toast('產生失敗：' + (e.code || e.message)); }
 }
@@ -3408,7 +3403,7 @@ const museLT = v => typeof v === 'string' ? esc2(v.slice(0, 16).replace('T', ' '
 function openInbox(t0){
   let tid = (t0 && t0.id) || (S.view === 'trip' && S.tripId) || (S.trips[0] && S.trips[0].id); const edits = {}, dest = {};
   const tr = () => S.trips.find(x => x.id === tid) || S.trips[0];
-  const done = async (it, st) => { try { await SDK.updateDoc(it.ref, { status: st }); } catch (e) { toast('更新失敗：' + (e.code || e.message)); } };
+  const done = async (it, st) => { try { const ik = it.p && it.p.import_key; const same = ik ? musePending().filter(x => x.kind === it.kind && x.p && x.p.import_key === ik) : [it]; await Promise.all([...new Set([it, ...same])].map(x => R().update(x.ref, { status: st }))); } catch (e) { toast('更新失敗：' + (e.code || e.message)); } };
   sheet('📬 Muse 待確認', '<div id="mu_box"></div>', (el, close) => {
     const box = el.querySelector('#mu_box');
     const draw = () => {
