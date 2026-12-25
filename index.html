@@ -3304,14 +3304,15 @@ service cloud.firestore { match /databases/{db}/documents {
   match /users/{u}/private/{d} { allow read, write: if request.auth.uid == u; }
   match /users/{u}/inbox/{k}/items/{i} {
     allow read, update, delete: if request.auth.uid == u;
-    allow create: if get(/databases/$(db)/documents/users/$(u)/private/muse).data.key == k
+    allow get: if i == 'probe' && get(/databases/$(db)/documents/users/$(u)/private/muse).data.key == k;
+    allow create: if (request.auth != null && request.auth.uid == u) || (get(/databases/$(db)/documents/users/$(u)/private/muse).data.key == k
       && request.resource.data.keys().hasOnly(['kind','payload','source_url','trip_id','status'])
       && request.resource.data.keys().hasAll(['kind','payload','status'])
       && request.resource.data.kind in ['place','flight','stay']
       && request.resource.data.status == 'pending'
       && request.resource.data.payload is string && request.resource.data.payload.size() < 20000
       && (!('source_url' in request.resource.data) || (request.resource.data.source_url is string && request.resource.data.source_url.size() < 600))
-      && (!('trip_id' in request.resource.data) || request.resource.data.trip_id == null || (request.resource.data.trip_id is string && request.resource.data.trip_id.size() < 80));
+      && (!('trip_id' in request.resource.data) || request.resource.data.trip_id == null || (request.resource.data.trip_id is string && request.resource.data.trip_id.size() < 80)));
   }
   match /invites/{c} { allow read, create: if request.auth != null; }
   match /trips/{t} {
@@ -3333,7 +3334,7 @@ const musePending = () => [...museItems.values()].filter(x => x.status === 'pend
 const museN = () => { const n = musePending().length; return n ? ' ' + n : ''; };
 function museStart(){
   museStop(); museErr = '';
-  unsubMuseKey = SDK.onSnapshot(museRef(), snap => { museDoc = snap.exists() ? snap.data() : null; museErr = ''; museWatch(); museUI(); }, err => { museErr = err.code || String(err.message); museUI(); });
+  unsubMuseKey = SDK.onSnapshot(museRef(), snap => { museDoc = snap.exists() ? snap.data() : null; museErr = ''; museWatch(); museProbe(museDoc && museDoc.key); museUI(); }, err => { museErr = err.code || String(err.message); museUI(); });
 }
 function museStop(){
   try { unsubMuseKey?.(); } catch (e) {} unsubMuseKey = null;
@@ -3347,6 +3348,11 @@ function museRead(d){
   if (p && p.kind && p.kind !== x.kind) bad = '類型和內容不一致，已擋下';
   let ts = 0; try { const c = d._document && d._document.createTime; ts = ((c && c.toTimestamp ? c.toTimestamp().seconds : c && c.timestamp ? c.timestamp.seconds : 0) || 0) * 1000; } catch (e) {}
   return { kind: x.kind, status: x.status || 'pending', p, bad, src: typeof x.source_url === 'string' ? x.source_url : '', tripId: typeof x.trip_id === 'string' ? x.trip_id : '', ts };
+}
+const museProbed = new Set();
+async function museProbe(k){
+  if (!k || museProbed.has(k)) return; museProbed.add(k);
+  try { await SDK.setDoc(SDK.doc(db, 'users', user.uid, 'inbox', k, 'items', 'probe'), { kind: 'ping', status: 'done', payload: 'ok' }); } catch (e) { museProbed.delete(k); }
 }
 function museWatch(){
   const keys = museKeys(), sig = keys.join(','); if (sig === museSig) return; museSig = sig;
